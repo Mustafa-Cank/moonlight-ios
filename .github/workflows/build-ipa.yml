@@ -1,0 +1,86 @@
+name: Build unsigned IPA
+
+# Builds an unsigned Moonlight.ipa for sideloading (SideStore / AltStore / LiveContainer).
+# Runs on GitHub's free macOS runners (free for public repositories).
+
+on:
+  push:
+    branches:
+      - fsr
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    # Intel runners: the arm64 macOS pool has been hitting capacity limits
+    # ("job was not acquired by Runner"), so use the x86_64 image instead.
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select newest Xcode
+        run: |
+          ls -ld /Applications/Xcode*.app
+          # Moonlight.xcodeproj hardcodes /Applications/Xcode.app/.../usr/include,
+          # and on this runner image Xcode.app points at Xcode 16.4. Mixing two
+          # toolchains gives "redefinition of module SwiftBridging", so repoint
+          # Xcode.app at the newest Xcode 26 and use it everywhere.
+          XC=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
+          XC=$(cd "$XC" && pwd -P)
+          echo "Using $XC"
+          sudo rm -f /Applications/Xcode.app
+          sudo ln -s "$XC" /Applications/Xcode.app
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Download dependencies
+        run: python3 setup-deps.py
+
+      - name: Build (device, unsigned)
+        run: |
+          xcodebuild -project Moonlight.xcodeproj \
+            -scheme Moonlight \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
+          echo "App bundle: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Moonlight-FSR.ipa Payload
+          ls -lh Moonlight-FSR.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moonlight-FSR-ipa
+          path: Moonlight-FSR.ipa
+
+      - name: Publish as release (latest build)
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fsr-build-${{ github.run_number }}
+          name: Moonlight FSR build ${{ github.run_number }}
+          files: Moonlight-FSR.ipa
+          prerelease: true
+          target_commitish: ${{ github.sha }}
