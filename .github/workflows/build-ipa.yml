@@ -32,21 +32,17 @@ jobs:
       - name: Select newest Xcode
         run: |
           ls -ld /Applications/Xcode*.app
-          # The runner image exposes the same Xcode under several names
-          # (Xcode.app, Xcode_26.3.app, Xcode_26.3.0.app). Mixing them makes
-          # clang see duplicate module maps ("redefinition of module
-          # SwiftBridging"), so select /Applications/Xcode.app when it is
-          # already Xcode 26+, otherwise the real path of the newest one.
-          DEFAULT_VER=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /Applications/Xcode.app/Contents/Info.plist 2>/dev/null || echo 0)
-          if [ "${DEFAULT_VER%%.*}" -ge 26 ]; then
-            XC=/Applications/Xcode.app
-          else
-            XC=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
-            XC=$(cd "$XC" && pwd -P)
-          fi
+          # Moonlight.xcodeproj hardcodes /Applications/Xcode.app/.../usr/include,
+          # and on this runner image Xcode.app points at Xcode 16.4. Mixing two
+          # toolchains gives "redefinition of module SwiftBridging", so repoint
+          # Xcode.app at the newest Xcode 26 and use it everywhere.
+          XC=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
+          XC=$(cd "$XC" && pwd -P)
           echo "Using $XC"
-          sudo xcode-select -s "$XC/Contents/Developer"
-          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo rm -f /Applications/Xcode.app
+          sudo ln -s "$XC" /Applications/Xcode.app
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
           xcodebuild -version
 
       - name: Download dependencies
@@ -63,7 +59,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            CLANG_ENABLE_EXPLICIT_MODULES=NO \
             build
 
       - name: Package IPA
