@@ -52,9 +52,6 @@ jobs:
       - name: Download dependencies
         run: python3 setup-deps.py
 
-      - name: Download iOS platform
-        run: xcodebuild -downloadPlatform iOS
-
       - name: Build (device, unsigned)
         run: |
           xcodebuild -project Moonlight.xcodeproj \
