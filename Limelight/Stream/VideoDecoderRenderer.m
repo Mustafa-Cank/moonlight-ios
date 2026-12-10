@@ -8,6 +8,7 @@
 
 #import "VideoDecoderRenderer.h"
 #import "StreamView.h"
+#import "FSRUpscaler.h"
 
 #if !__has_include(<libavcodec/avcodec.h>)
 #error "Missing dependencies. Please run 'python3 setup-deps.py' to fetch prebuilt libraries."
@@ -38,6 +39,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     CADisplayLink* _displayLink;
     BOOL framePacing;
+    
+    // FSR 1.0 client-side upscaling (nil if disabled or unavailable)
+    FSRUpscaler* _fsr;
+    BOOL _usingFSR;
 }
 
 - (void)reinitializeDisplayLayer
@@ -74,6 +79,19 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         [_view.layer addSublayer:displayLayer];
     }
     
+    if (_fsr != nil) {
+        // The FSR layer sits exactly on top of the normal display layer
+        _fsr.layer.position = displayLayer.position;
+        _fsr.layer.bounds = displayLayer.bounds;
+        _fsr.layer.hidden = YES;
+        [_fsr updateDrawableSizeForBounds:displayLayer.bounds scale:[UIScreen mainScreen].nativeScale];
+        if (_fsr.layer.superlayer == nil) {
+            [_view.layer addSublayer:_fsr.layer];
+        }
+        [_fsr invalidate];
+        _usingFSR = NO;
+    }
+    
     if (formatDesc != nil) {
         CFRelease(formatDesc);
         formatDesc = nil;
@@ -90,6 +108,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     framePacing = useFramePacing;
     
     parameterSetBuffers = [[NSMutableArray alloc] init];
+    
+    if ([FSRUpscaler isEnabled]) {
+        _fsr = [[FSRUpscaler alloc] init];
+    }
     
     [self reinitializeDisplayLayer];
     
@@ -146,6 +168,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 - (void)stop
 {
     [_displayLink invalidate];
+    [_fsr invalidate];
 }
 
 #define NALU_START_PREFIX_SIZE 3
@@ -510,6 +533,19 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             // Unsupported codec!
             abort();
         }
+        
+        // Use FSR upscaling for SDR streams smaller than the screen
+        if (_fsr != nil && formatDesc != NULL) {
+            BOOL useFSR = !(videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
+                          [_fsr prepareForFormatDescription:formatDesc];
+            if (useFSR != _usingFSR) {
+                Log(LOG_I, @"FSR upscaling %@", useFSR ? @"enabled" : @"disabled");
+                _usingFSR = useFSR;
+                if (!useFSR) {
+                    _fsr.layer.hidden = YES;
+                }
+            }
+        }
     }
     
     if (formatDesc == NULL) {
@@ -519,7 +555,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
     
     // Check for previous decoder errors before doing anything
-    if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+    if (!_usingFSR && displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
         Log(LOG_E, @"Display layer rendering failed: %@", displayLayer.error);
         
         // Recreate the display layer. We are already on the main thread,
@@ -597,12 +633,31 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return DR_NEED_IDR;
     }
 
-    // Enqueue the next frame
-    [self->displayLayer enqueueSampleBuffer:sampleBuffer];
+    if (_usingFSR) {
+        // Decode and draw the frame upscaled with FSR
+        OSStatus fsrStatus = [_fsr decodeAndRenderSampleBuffer:sampleBuffer];
+        if (fsrStatus != noErr) {
+            CFRelease(dataBlockBuffer);
+            CFRelease(frameBlockBuffer);
+            CFRelease(sampleBuffer);
+            return DR_NEED_IDR;
+        }
+    }
+    else {
+        // Enqueue the next frame
+        [self->displayLayer enqueueSampleBuffer:sampleBuffer];
+    }
     
     if (du->frameType == FRAME_TYPE_IDR) {
-        // Ensure the layer is visible now
-        self->displayLayer.hidden = NO;
+        // Ensure the right layer is visible now
+        if (_usingFSR) {
+            self->displayLayer.hidden = YES;
+            self->_fsr.layer.hidden = NO;
+        }
+        else {
+            self->_fsr.layer.hidden = YES;
+            self->displayLayer.hidden = NO;
+        }
         
         // Tell our parent VC to hide the progress indicator
         [self->_callbacks videoContentShown];
