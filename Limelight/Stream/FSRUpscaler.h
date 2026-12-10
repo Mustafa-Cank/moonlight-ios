@@ -17,13 +17,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface FSRUpscaler : NSObject
 
-// YES when the user hasn't turned it off (NSUserDefaults "FSRUpscalingEnabled", default YES)
-// and the device has a Metal GPU.
-+ (BOOL)isEnabled;
-
 // The layer that shows the upscaled picture. Add it to the view hierarchy.
 @property (nonatomic, readonly) CAMetalLayer* layer;
 
+// Returns nil if Metal is unavailable.
 - (nullable instancetype)init;
 
 // Called on the main thread when the layer's bounds are set.

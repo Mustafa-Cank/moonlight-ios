@@ -266,15 +266,6 @@ typedef struct {
     float _sharpness;
 }
 
-+ (BOOL)isEnabled
-{
-    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-    if ([defaults objectForKey:@"FSRUpscalingEnabled"] != nil && ![defaults boolForKey:@"FSRUpscalingEnabled"]) {
-        return NO;
-    }
-    return MTLCreateSystemDefaultDevice() != nil;
-}
-
 - (nullable instancetype)init
 {
     self = [super init];
@@ -320,12 +311,8 @@ typedef struct {
         return nil;
     }
 
-    // Sharpness in "stops": 0 = strongest, 0.2 is AMD's usual default. Lower is sharper.
-    float stops = 0.2f;
-    if ([[NSUserDefaults standardUserDefaults] objectForKey:@"FSRSharpnessStops"] != nil) {
-        stops = [[NSUserDefaults standardUserDefaults] floatForKey:@"FSRSharpnessStops"];
-    }
-    _sharpness = exp2f(-MAX(stops, 0.0f));
+    // RCAS sharpness in "stops" (0 = strongest); 0.2 is AMD's usual default
+    _sharpness = exp2f(-0.2f);
 
     _layer = [CAMetalLayer layer];
     _layer.device = _device;
