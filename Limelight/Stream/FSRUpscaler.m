@@ -267,12 +267,19 @@ typedef struct {
 
     // Newest decoded frame, drawn once per display refresh
     CVPixelBufferRef _latestFrame;
+    CFTimeInterval _latestFrameDecodeStart;
+    CFTimeInterval _decodeStart;
+    OSStatus _decodeError;
+    int _framesInFlight;
 
     // Stats for the performance overlay
     size_t _inWidth, _inHeight;
     double _gpuTimeTotal;
     int _gpuTimeFrames;
     double _gpuTimeAvgMs;
+    double _latencyTotal;
+    int _latencyFrames;
+    double _latencyAvgMs;
 }
 
 + (BOOL)isEnabled
@@ -307,7 +314,7 @@ typedef struct {
     desc.vertexFunction = [library newFunctionWithName:@"fsr_vertex"];
 
     desc.fragmentFunction = [library newFunctionWithName:@"fsr_easu"];
-    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     _easuPipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&error];
     if (_easuPipeline == nil) {
         Log(LOG_E, @"FSR: EASU pipeline failed: %@", error);
@@ -339,6 +346,12 @@ typedef struct {
     _layer.backgroundColor = [UIColor blackColor].CGColor;
     _layer.hidden = YES;
     _layer.allowsNextDrawableTimeout = YES;
+    if (@available(iOS 16.0, tvOS 16.0, *)) {
+        // Tag as sRGB so iOS colour-matches it to the P3 panel like the stock video layer
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        _layer.colorspace = srgb;
+        CGColorSpaceRelease(srgb);
+    }
 
     Log(LOG_I, @"FSR: upscaler initialized (sharpness %.2f)", _sharpness);
     return self;
@@ -376,16 +389,24 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
                                      CMTime presentationDuration)
 {
     FSRUpscaler* me = (__bridge FSRUpscaler*)decompressionOutputRefCon;
-    OSStatus* outStatus = (OSStatus*)sourceFrameRefCon;
 
-    if (status != noErr || imageBuffer == NULL) {
-        if (outStatus != NULL) {
-            *outStatus = (status != noErr) ? status : kVTVideoDecoderBadDataErr;
-        }
+    if (status != noErr) {
+        [me setDecodeError:status];
+        return;
+    }
+    if (imageBuffer == NULL) {
+        // The decoder dropped this frame on purpose; not an error
         return;
     }
 
     [me storeLatestFrame:imageBuffer];
+}
+
+- (void)setDecodeError:(OSStatus)status
+{
+    @synchronized (self) {
+        _decodeError = status;
+    }
 }
 
 - (void)storeLatestFrame:(CVPixelBufferRef)pixelBuffer
@@ -396,27 +417,38 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
             CVPixelBufferRelease(_latestFrame);
         }
         _latestFrame = pixelBuffer;
+        _latestFrameDecodeStart = _decodeStart;
     }
 }
 
 - (void)renderLatestFrame
 {
     CVPixelBufferRef frame;
+    CFTimeInterval decodeStart;
     @synchronized (self) {
         frame = _latestFrame;
+        decodeStart = _latestFrameDecodeStart;
         _latestFrame = NULL;
     }
     if (frame != NULL) {
-        [self renderPixelBuffer:frame];
+        BOOL presented = [self renderPixelBuffer:frame decodeStart:decodeStart];
         CVPixelBufferRelease(frame);
+
+        // Show the layer only once it has a real frame, so the first IDR isn't a black flash
+        if (presented && _layer.hidden) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _layer.hidden = NO;
+            [CATransaction commit];
+        }
     }
 }
 
 - (NSString*)statsText
 {
     @synchronized (self) {
-        return [NSString stringWithFormat:@"Upscaler: FSR 1.0 %zux%zu -> %.0fx%.0f (GPU %.2f ms)",
-                _inWidth, _inHeight, _drawableSize.width, _drawableSize.height, _gpuTimeAvgMs];
+        return [NSString stringWithFormat:@"Upscaler: FSR 1.0 %zux%zu -> %.0fx%.0f (GPU %.2f ms, decode to screen %.1f ms)",
+                _inWidth, _inHeight, _drawableSize.width, _drawableSize.height, _gpuTimeAvgMs, _latencyAvgMs];
     }
 }
 
@@ -484,9 +516,12 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
 
     // Synchronous decode: the callback stores the frame before this returns.
     // The caller draws the newest one once per display refresh.
-    OSStatus callbackStatus = noErr;
+    @synchronized (self) {
+        _decodeError = noErr;
+        _decodeStart = CACurrentMediaTime();
+    }
     VTDecodeInfoFlags infoFlags = 0;
-    OSStatus status = VTDecompressionSessionDecodeFrame(_session, sampleBuffer, 0, &callbackStatus, &infoFlags);
+    OSStatus status = VTDecompressionSessionDecodeFrame(_session, sampleBuffer, 0, NULL, &infoFlags);
     if (status != noErr) {
         Log(LOG_E, @"FSR: decode failed: %d", (int)status);
         if (status == kVTInvalidSessionErr) {
@@ -495,18 +530,25 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
         }
         return status;
     }
-    return callbackStatus;
+    @synchronized (self) {
+        return _decodeError;
+    }
 }
 
-- (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer
+- (BOOL)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer decodeStart:(CFTimeInterval)decodeStart
 {
     @synchronized (self) {
+        // Never let nextDrawable block the main thread: drop this frame if the GPU is behind
+        if (_framesInFlight >= 2) {
+            return NO;
+        }
+
         size_t inW = CVPixelBufferGetWidth(pixelBuffer);
         size_t inH = CVPixelBufferGetHeight(pixelBuffer);
         NSUInteger outW = (NSUInteger)_drawableSize.width;
         NSUInteger outH = (NSUInteger)_drawableSize.height;
         if (inW == 0 || inH == 0 || outW == 0 || outH == 0) {
-            return;
+            return NO;
         }
 
         _inWidth = inW;
@@ -518,12 +560,12 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
                                                       MTLPixelFormatBGRA8Unorm, inW, inH, 0,
                                                       &cvTexture) != kCVReturnSuccess || cvTexture == NULL) {
             Log(LOG_E, @"FSR: CVMetalTextureCacheCreateTextureFromImage failed");
-            return;
+            return NO;
         }
         id<MTLTexture> inTexture = CVMetalTextureGetTexture(cvTexture);
 
         if (_intermediate == nil || _intermediate.width != outW || _intermediate.height != outH) {
-            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                           width:outW
                                                                                          height:outH
                                                                                       mipmapped:NO];
@@ -535,7 +577,7 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
         id<CAMetalDrawable> drawable = [_layer nextDrawable];
         if (drawable == nil) {
             CFRelease(cvTexture);
-            return;
+            return NO;
         }
 
         id<MTLCommandBuffer> cmd = [_queue commandBuffer];
@@ -582,21 +624,41 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
             [enc endEncoding];
         }
 
+        __weak FSRUpscaler* weakSelf = self;
+        [drawable addPresentedHandler:^(id<MTLDrawable> presentedDrawable) {
+            if (presentedDrawable.presentedTime > 0) {
+                [weakSelf recordLatency:presentedDrawable.presentedTime - decodeStart];
+            }
+        }];
         [cmd presentDrawable:drawable];
 
         // Keep the decoded frame alive until the GPU is done with it
-        __weak FSRUpscaler* weakSelf = self;
+        _framesInFlight++;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             CFRelease(cvTexture);
             [weakSelf recordGPUTime:buffer.GPUEndTime - buffer.GPUStartTime];
         }];
         [cmd commit];
+        return YES;
+    }
+}
+
+- (void)recordLatency:(double)seconds
+{
+    @synchronized (self) {
+        _latencyTotal += seconds;
+        if (++_latencyFrames >= 60) {
+            _latencyAvgMs = _latencyTotal / _latencyFrames * 1000.0;
+            _latencyTotal = 0;
+            _latencyFrames = 0;
+        }
     }
 }
 
 - (void)recordGPUTime:(double)seconds
 {
     @synchronized (self) {
+        _framesInFlight--;
         _gpuTimeTotal += seconds;
         if (++_gpuTimeFrames >= 60) {
             _gpuTimeAvgMs = _gpuTimeTotal / _gpuTimeFrames * 1000.0;

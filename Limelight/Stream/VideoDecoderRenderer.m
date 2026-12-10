@@ -174,7 +174,12 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 - (void)stop
 {
     [_displayLink invalidate];
-    [_fsr invalidate];
+    
+    // stop is called off the main thread; tear down on the main thread, where decoding happens
+    FSRUpscaler* fsr = _fsr;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [fsr invalidate];
+    });
 }
 
 #define NALU_START_PREFIX_SIZE 3
@@ -643,8 +648,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         // Decode and draw the frame upscaled with FSR
         OSStatus fsrStatus = [_fsr decodeAndRenderSampleBuffer:sampleBuffer];
         if (fsrStatus != noErr) {
-            // If FSR keeps failing, stop using it for this stream instead of looping on IDR frames
-            if (++_fsrFailures >= 5) {
+            // If FSR keeps failing on IDR frames, stop using it for this stream instead of looping.
+            // P-frame errors after packet loss are normal and just wait for the next IDR.
+            if (du->frameType == FRAME_TYPE_IDR && ++_fsrFailures >= 3) {
                 Log(LOG_E, @"FSR failed %d times in a row, falling back to the normal renderer", _fsrFailures);
                 [_fsr invalidate];
                 [_fsr.layer removeFromSuperlayer];
@@ -668,8 +674,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         if (_usingFSR) {
+            // The FSR layer shows itself once its first frame is on screen
             self->displayLayer.hidden = YES;
-            self->_fsr.layer.hidden = NO;
         }
         else {
             self->_fsr.layer.hidden = YES;
