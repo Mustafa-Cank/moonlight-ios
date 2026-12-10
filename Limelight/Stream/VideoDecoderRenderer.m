@@ -43,6 +43,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     // FSR 1.0 client-side upscaling (nil if disabled or unavailable)
     FSRUpscaler* _fsr;
     BOOL _usingFSR;
+    int _fsrFailures;
 }
 
 - (void)reinitializeDisplayLayer
@@ -109,7 +110,9 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     parameterSetBuffers = [[NSMutableArray alloc] init];
     
-    _fsr = [[FSRUpscaler alloc] init];
+    if ([FSRUpscaler isEnabled]) {
+        _fsr = [[FSRUpscaler alloc] init];
+    }
     
     [self reinitializeDisplayLayer];
     
@@ -160,6 +163,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                 }
             }
         }
+    }
+    
+    if (_usingFSR) {
+        // Only the newest decoded frame is drawn, so a backlog never queues up behind vsync
+        [_fsr renderLatestFrame];
     }
 }
 
@@ -635,11 +643,20 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         // Decode and draw the frame upscaled with FSR
         OSStatus fsrStatus = [_fsr decodeAndRenderSampleBuffer:sampleBuffer];
         if (fsrStatus != noErr) {
+            // If FSR keeps failing, stop using it for this stream instead of looping on IDR frames
+            if (++_fsrFailures >= 5) {
+                Log(LOG_E, @"FSR failed %d times in a row, falling back to the normal renderer", _fsrFailures);
+                [_fsr invalidate];
+                [_fsr.layer removeFromSuperlayer];
+                _fsr = nil;
+                _usingFSR = NO;
+            }
             CFRelease(dataBlockBuffer);
             CFRelease(frameBlockBuffer);
             CFRelease(sampleBuffer);
             return DR_NEED_IDR;
         }
+        _fsrFailures = 0;
     }
     else {
         // Enqueue the next frame
@@ -647,7 +664,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
     
     if (du->frameType == FRAME_TYPE_IDR) {
-        // Ensure the right layer is visible now
+        // Ensure the right layer is visible now (without the implicit fade)
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         if (_usingFSR) {
             self->displayLayer.hidden = YES;
             self->_fsr.layer.hidden = NO;
@@ -656,6 +675,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             self->_fsr.layer.hidden = YES;
             self->displayLayer.hidden = NO;
         }
+        [CATransaction commit];
         
         // Tell our parent VC to hide the progress indicator
         [self->_callbacks videoContentShown];
@@ -667,6 +687,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     CFRelease(sampleBuffer);
     
     return DR_OK;
+}
+
+- (NSString*)upscalerStatsText {
+    return _usingFSR ? [_fsr statsText] : nil;
 }
 
 - (void)setHdrMode:(BOOL)enabled {

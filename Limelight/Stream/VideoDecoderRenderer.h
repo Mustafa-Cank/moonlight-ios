@@ -21,6 +21,9 @@
 - (void)stop;
 - (void)setHdrMode:(BOOL)enabled;
 
+// Line for the performance overlay, or nil when no upscaler is active
+- (NSString*)upscalerStatsText;
+
 - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(int)bufferType decodeUnit:(PDECODE_UNIT)du;
 
 @end

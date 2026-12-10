@@ -264,6 +264,22 @@ typedef struct {
     VTDecompressionSessionRef _session;
     CGSize _drawableSize;
     float _sharpness;
+
+    // Newest decoded frame, drawn once per display refresh
+    CVPixelBufferRef _latestFrame;
+
+    // Stats for the performance overlay
+    size_t _inWidth, _inHeight;
+    double _gpuTimeTotal;
+    int _gpuTimeFrames;
+    double _gpuTimeAvgMs;
+}
+
++ (BOOL)isEnabled
+{
+    // Settings app toggle; enabled unless the user turned it off
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:@"fsrEnabled"];
+    return value == nil || [value boolValue];
 }
 
 - (nullable instancetype)init
@@ -312,7 +328,8 @@ typedef struct {
     }
 
     // RCAS sharpness in "stops" (0 = strongest); 0.2 is AMD's usual default
-    _sharpness = exp2f(-0.2f);
+    id stops = [[NSUserDefaults standardUserDefaults] objectForKey:@"fsrSharpness"];
+    _sharpness = exp2f(-(stops != nil ? MAX([stops floatValue], 0.0f) : 0.2f));
 
     _layer = [CAMetalLayer layer];
     _layer.device = _device;
@@ -321,14 +338,19 @@ typedef struct {
     _layer.opaque = YES;
     _layer.backgroundColor = [UIColor blackColor].CGColor;
     _layer.hidden = YES;
+    _layer.allowsNextDrawableTimeout = YES;
 
-    Log(LOG_I, @"FSR: upscaler initialized");
+    Log(LOG_I, @"FSR: upscaler initialized (sharpness %.2f)", _sharpness);
     return self;
 }
 
 - (void)dealloc
 {
     [self invalidate];
+    if (_latestFrame != NULL) {
+        CVPixelBufferRelease(_latestFrame);
+        _latestFrame = NULL;
+    }
     if (_textureCache != NULL) {
         CFRelease(_textureCache);
         _textureCache = NULL;
@@ -339,7 +361,7 @@ typedef struct {
 {
     @synchronized (self) {
         _layer.contentsScale = scale;
-        _drawableSize = CGSizeMake(floor(bounds.size.width * scale), floor(bounds.size.height * scale));
+        _drawableSize = CGSizeMake(round(bounds.size.width * scale), round(bounds.size.height * scale));
         _layer.drawableSize = _drawableSize;
         _intermediate = nil;
     }
@@ -363,7 +385,39 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
         return;
     }
 
-    [me renderPixelBuffer:imageBuffer];
+    [me storeLatestFrame:imageBuffer];
+}
+
+- (void)storeLatestFrame:(CVPixelBufferRef)pixelBuffer
+{
+    @synchronized (self) {
+        CVPixelBufferRetain(pixelBuffer);
+        if (_latestFrame != NULL) {
+            CVPixelBufferRelease(_latestFrame);
+        }
+        _latestFrame = pixelBuffer;
+    }
+}
+
+- (void)renderLatestFrame
+{
+    CVPixelBufferRef frame;
+    @synchronized (self) {
+        frame = _latestFrame;
+        _latestFrame = NULL;
+    }
+    if (frame != NULL) {
+        [self renderPixelBuffer:frame];
+        CVPixelBufferRelease(frame);
+    }
+}
+
+- (NSString*)statsText
+{
+    @synchronized (self) {
+        return [NSString stringWithFormat:@"Upscaler: FSR 1.0 %zux%zu -> %.0fx%.0f (GPU %.2f ms)",
+                _inWidth, _inHeight, _drawableSize.width, _drawableSize.height, _gpuTimeAvgMs];
+    }
 }
 
 - (BOOL)prepareForFormatDescription:(CMVideoFormatDescriptionRef)formatDesc
@@ -375,11 +429,18 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
         drawableSize = _drawableSize;
     }
 
-    // FSR is only an upscaler. If the stream already fills the screen, use the normal path.
+    // FSR only helps when it really upscales; below ~1.2x it mostly sharpens compression noise.
     if (dims.width <= 0 || dims.height <= 0 ||
-        (dims.width >= drawableSize.width && dims.height >= drawableSize.height)) {
-        Log(LOG_I, @"FSR: stream %dx%d >= screen %.0fx%.0f, not upscaling",
+        (drawableSize.width < dims.width * 1.2 && drawableSize.height < dims.height * 1.2)) {
+        Log(LOG_I, @"FSR: stream %dx%d vs screen %.0fx%.0f, not upscaling",
             dims.width, dims.height, drawableSize.width, drawableSize.height);
+        [self invalidate];
+        return NO;
+    }
+
+    // Give the GPU a break when the phone is running hot
+    if ([NSProcessInfo processInfo].thermalState >= NSProcessInfoThermalStateSerious) {
+        Log(LOG_W, @"FSR: device is hot, not upscaling");
         [self invalidate];
         return NO;
     }
@@ -421,8 +482,8 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
         return kVTInvalidSessionErr;
     }
 
-    // Synchronous decode: the callback (and our render) runs before this returns,
-    // so frames are shown as soon as they are decoded, like the original path.
+    // Synchronous decode: the callback stores the frame before this returns.
+    // The caller draws the newest one once per display refresh.
     OSStatus callbackStatus = noErr;
     VTDecodeInfoFlags infoFlags = 0;
     OSStatus status = VTDecompressionSessionDecodeFrame(_session, sampleBuffer, 0, &callbackStatus, &infoFlags);
@@ -448,6 +509,10 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
             return;
         }
 
+        _inWidth = inW;
+        _inHeight = inH;
+
+        CVMetalTextureCacheFlush(_textureCache, 0);
         CVMetalTextureRef cvTexture = NULL;
         if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, pixelBuffer, NULL,
                                                       MTLPixelFormatBGRA8Unorm, inW, inH, 0,
@@ -520,10 +585,24 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
         [cmd presentDrawable:drawable];
 
         // Keep the decoded frame alive until the GPU is done with it
+        __weak FSRUpscaler* weakSelf = self;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             CFRelease(cvTexture);
+            [weakSelf recordGPUTime:buffer.GPUEndTime - buffer.GPUStartTime];
         }];
         [cmd commit];
+    }
+}
+
+- (void)recordGPUTime:(double)seconds
+{
+    @synchronized (self) {
+        _gpuTimeTotal += seconds;
+        if (++_gpuTimeFrames >= 60) {
+            _gpuTimeAvgMs = _gpuTimeTotal / _gpuTimeFrames * 1000.0;
+            _gpuTimeTotal = 0;
+            _gpuTimeFrames = 0;
+        }
     }
 }
 
@@ -534,6 +613,9 @@ static void FSRDecompressionCallback(void* decompressionOutputRefCon,
         VTDecompressionSessionInvalidate(_session);
         CFRelease(_session);
         _session = NULL;
+    }
+    if (_textureCache != NULL) {
+        CVMetalTextureCacheFlush(_textureCache, 0);
     }
 }
 
