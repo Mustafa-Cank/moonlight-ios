@@ -334,9 +334,10 @@ typedef struct {
         return nil;
     }
 
-    // RCAS sharpness in "stops" (0 = strongest); 0.2 is AMD's usual default
+    // RCAS sharpness in "stops" (0 = strongest). Default 0.5, milder than AMD's 0.2,
+    // because sharpening compressed video also sharpens its blocking and ringing.
     id stops = [[NSUserDefaults standardUserDefaults] objectForKey:@"fsrSharpness"];
-    _sharpness = exp2f(-(stops != nil ? MAX([stops floatValue], 0.0f) : 0.2f));
+    _sharpness = exp2f(-(stops != nil ? MAX([stops floatValue], 0.0f) : 0.5f));
 
     _layer = [CAMetalLayer layer];
     _layer.device = _device;

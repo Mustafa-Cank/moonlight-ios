@@ -30,7 +30,7 @@
 			<key>Key</key>
 			<string>fsrSharpness</string>
 			<key>DefaultValue</key>
-			<string>0.2</string>
+			<string>0.5</string>
 			<key>Values</key>
 			<array>
 				<string>1.0</string>
@@ -41,8 +41,8 @@
 			<key>Titles</key>
 			<array>
 				<string>Soft</string>
-				<string>Medium</string>
-				<string>Default</string>
+				<string>Medium (default)</string>
+				<string>Strong</string>
 				<string>Sharp</string>
 			</array>
 		</dict>
